@@ -7,7 +7,12 @@ test "generates typed PostgreSQL functions and preserves placeholders" {
     assert out.contains("pub r#title: Option<str>")
     assert out.contains("sql.query_one<FindTaskRow>")
     assert out.contains("sql.ToVal.to_val(p.r#id)?")
-    assert out.contains("$$$$1")
+    assert out.contains("$1")
+}
+
+test "raw string fences cannot be terminated by SQL content" {
+    assert literal("SELECT $1") == r##"r#"SELECT $1"#"##
+    assert literal(r##"SELECT '"#'"##) == r###"r##"SELECT '"#'"##"###
 }
 
 test "rejects unsupported types and unsafe identifiers" {
@@ -15,4 +20,23 @@ test "rejects unsupported types and unsafe identifiers" {
     assert bad.is_err()
     let bad_type: Option<str> = try column_type(std.json.Cursor.new(r#"{"not_null":true,"type":{"name":"unknown_type"}}"#))
     assert bad_type.is_none()
+}
+
+test "generates both execution modes and refuses unsupported modes" {
+    let request = r#"{"settings":{"engine":"postgresql"},"queries":[{"name":"DeleteTask","cmd":":exec","text":"DELETE FROM tasks","params":[],"columns":[]},{"name":"CountChanges","cmd":":execrows","text":"UPDATE tasks SET title = 'x'","params":[],"columns":[]}]}"#
+    let out = generate(request)?
+    assert out.contains("fn r#DeleteTask() -> ()")
+    assert out.contains("let _ = sql.exec")
+    assert out.contains("fn r#CountChanges() -> i64")
+    let bad: Option<str> = try generate(request.replace(":execrows", ":copyfrom"))
+    assert bad.is_none()
+}
+
+test "rejects custom types, arrays, and generated name collisions" {
+    let custom: Option<str> = try column_type(std.json.Cursor.new(r#"{"type":{"schema":"public","name":"int8"}}"#))
+    assert custom.is_none()
+    let array: Option<str> = try column_type(std.json.Cursor.new(r#"{"is_array":true,"type":{"name":"int8"}}"#))
+    assert array.is_none()
+    let collision: Option<str> = try generate(r#"{"settings":{"engine":"postgresql"},"queries":[{"name":"Find","cmd":":one","text":"SELECT 1","params":[],"columns":[{"name":"n","not_null":true,"type":{"name":"int4"}}]},{"name":"FindRow","cmd":":exec","text":"DELETE FROM tasks","params":[],"columns":[]}]}"#)
+    assert collision.is_none()
 }
