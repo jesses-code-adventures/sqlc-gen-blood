@@ -1,0 +1,5 @@
+Package {
+    name: "sqlc_gen_blood"
+    version: "0.1.0"
+    entry: "sqlc_gen_blood.main"
+}

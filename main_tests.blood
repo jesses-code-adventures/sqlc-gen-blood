@@ -1,0 +1,18 @@
+namespace sqlc_gen_blood
+
+test "generates typed PostgreSQL functions and preserves placeholders" {
+    let request = r#"{"settings":{"engine":"postgresql"},"queries":[{"name":"FindTask","cmd":":one","text":"SELECT id, title FROM tasks WHERE id = $1","params":[{"number":1,"column":{"name":"id","not_null":true,"type":{"name":"int8"}}}],"columns":[{"name":"id","not_null":true,"type":{"name":"int8"}},{"name":"title","not_null":false,"type":{"name":"text"}}]}]}"#
+    let out = generate(request)?
+    assert out.contains("pub r#id: i64")
+    assert out.contains("pub r#title: Option<str>")
+    assert out.contains("sql.query_one<FindTaskRow>")
+    assert out.contains("sql.ToVal.to_val(p.r#id)?")
+    assert out.contains("$$$$1")
+}
+
+test "rejects unsupported types and unsafe identifiers" {
+    let bad = try identifier("bad-name")
+    assert bad.is_err()
+    let bad_type: Option<str> = try column_type(std.json.Cursor.new(r#"{"not_null":true,"type":{"name":"unknown_type"}}"#))
+    assert bad_type.is_none()
+}
