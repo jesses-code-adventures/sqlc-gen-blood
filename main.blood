@@ -13,28 +13,239 @@ pub fn identifier(name: str) -> str fails { Unsupported } {
     name.clone()
 }
 
-fn column_type(c: std.json.Cursor) -> str fails { std.json.Bad, Unsupported } {
-    if c.bool_or("is_array", false)? || c.bool_or("is_sqlc_slice", false)? {
-        fail Unsupported { reason: "arrays and sqlc.slice are not supported yet" }
+/// A PostgreSQL enum from the catalog.
+struct PgEnum { key: str, name: str, vals: Vec<str> }
+
+/// What column types depend on besides the column itself.
+struct Types {
+    /// JSON object from the `types` plugin option: "schema.table.column" to a PostgreSQL type,
+    /// optionally ending in `[]` and then `?` for nullable.
+    overrides: str,
+    enums: Vec<PgEnum>,
+    used_enums: Set<str>,
+    used_array: bool,
+    /// The enums that arrays are used of.
+    used_arrays: Set<str>,
+}
+
+/// A table or view as a struct, for the queries that return all of it.
+struct TableStruct { key: str, name: str, fields: str }
+
+/// `pending_amend` becomes `PendingAmend`.
+fn pascal(text: str) -> str fails { Unsupported } {
+    let out = ""
+    let upper = true
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '_' || c == '-' || c == ' ' {
+            upper = true
+        } else {
+            if upper { out.push(std.text.ascii_upper_str(text[i..i + 1].clone())) } else { out.push(text[i..i + 1]) }
+            upper = false
+        }
     }
-    if c.opt_field("embed_table")?.is_some() {
-        fail Unsupported { reason: "sqlc.embed is not supported yet" }
+    identifier(out)?
+}
+
+fn pg_enums(root: std.json.Cursor) -> Vec<PgEnum> fails { std.json.Bad, Unsupported } {
+    let out: Vec<PgEnum> = []
+    let catalog = root.opt_field("catalog")? ?? { return out }
+    let schemas = catalog.opt_field("schemas")? ?? { return out }
+    while schemas.next_elem()? is .Some(schema) {
+        let schema_name = schema.field("name")?.as_str()?
+        let enums = schema.opt_field("enums")? ?? { continue }
+        while enums.next_elem()? is .Some(e) {
+            let name = e.field("name")?.as_str()?
+            let vals: Vec<str> = []
+            let items = e.field("vals")?
+            while items.next_elem()? is .Some(v) { vals.push(v.as_str()?) }
+            let prefix = if schema_name == "public" { "" } else { pascal(schema_name)? }
+            out.push(PgEnum { key: "$schema_name.$name", name: "$prefix${pascal(name)?}", vals })
+        }
     }
-    let name = c.field("type")?.field("name")?.as_str()?
-    let schema = c.field("type")?.str_or("schema", "")?
-    if schema != "" && schema != "pg_catalog" { fail Unsupported { reason: "custom PostgreSQL types need explicit codecs: $schema.$name" } }
+    out
+}
+
+fn enum_source(e: PgEnum) -> str fails { Unsupported } {
+    let name = e.name
+    let variants: Vec<str> = []
+    let seen: Set<str> = Set.new<str>()
+    let shows = ""
+    let parses = ""
+    for v in e.vals {
+        let variant = pascal(v)?
+        if !seen.insert(variant.clone()) { fail Unsupported { reason: "enum $name: two values become $variant" } }
+        shows.push("        .r#$variant => ${literal(v)},\n")
+        parses.push("        ${literal(v)} => .Some(.r#$variant),\n")
+        variants.push("r#$variant")
+    }
+    if variants.is_empty() { fail Unsupported { reason: "enum $name has no values" } }
+    let out = "@derive(std.Eq, Copy)\npub enum $name { ${std.text.join(variants, ", ")} }\n\n"
+    out.push("/// The PostgreSQL value.\npub fn $name.as_str(v: $name) -> str {\n    match v {\n$shows    }\n}\n\n")
+    out.push("pub fn $name.parse(s: str) -> Option<$name> {\n    match s {\n$parses        _ => .None,\n    }\n}\n\n")
+    out.push("impl sql.ToVal for $name {\n    fn to_val(v: $name) -> sql.Val fails { sql.Error } { sql.text(v.as_str()) }\n}\n\n")
+    out.push("impl sql.FromVal for $name {\n    fn from_val(v: sql.Val) -> $name fails { sql.Error } {\n        let s: str = sql.FromVal.from_val(v)?\n        $name.parse(s) ?? { fail sql.Error.Decode }\n    }\n}\n\n")
+    out
+}
+
+const ARRAY_SOURCE: str = r##"/// A one-dimensional PostgreSQL array of text-like values.
+@derive(std.Eq)
+pub struct TextArray { pub items: Vec<str> }
+
+impl sql.ToVal for TextArray {
+    fn to_val(v: TextArray) -> sql.Val fails { sql.Error } {
+        let out = "{"
+        for item in v.items {
+            if out.len() > 1 { out.push(",") }
+            out.push("\"")
+            out.push(item.replace("\\", "\\\\").replace("\"", "\\\""))
+            out.push("\"")
+        }
+        out.push("}")
+        sql.text(out)
+    }
+}
+
+impl sql.FromVal for TextArray {
+    fn from_val(v: sql.Val) -> TextArray fails { sql.Error } {
+        let given: Option<str> = sql.FromVal.from_val(v)?
+        // As in Go. An aggregate of no rows is NULL, though sqlc does not say so.
+        let .Some(s) = given else { return TextArray { items: [] } }
+        let n = s.len()
+        if n < 2 || s.byte(0) != '{' || s.byte(n - 1) != '}' { fail sql.Error.Decode }
+        let items: Vec<str> = []
+        let i: u64 = 1
+        while i < n - 1 {
+            let item: Vec<u8> = []
+            let quoted = s.byte(i) == '"'
+            if quoted { i = i + 1 }
+            loop {
+                if i >= n - 1 {
+                    if quoted { fail sql.Error.Decode }
+                    break
+                }
+                let c = s.byte(i)
+                if quoted && c == '"' { i = i + 1; break }
+                if !quoted && c == ',' { break }
+                // Nested arrays are not supported.
+                if !quoted && (c == '{' || c == '}') { fail sql.Error.Decode }
+                if c == '\\' { i = i + 1 }
+                item.push(s.byte(i))
+                i = i + 1
+            }
+            let text = std.Vec.into_str(move item) ?? { fail sql.Error.Decode }
+            // An unquoted NULL is a null element; the string is quoted.
+            if !quoted && (text == "NULL" || text.is_empty()) { fail sql.Error.Decode }
+            items.push(move text)
+            if i < n - 1 {
+                if s.byte(i) != ',' || i + 1 == n - 1 { fail sql.Error.Decode }
+                i = i + 1
+            }
+        }
+        TextArray { items }
+    }
+}
+
+"##
+
+fn enum_array_source(name: str) -> str {
+    r##"/// A one-dimensional PostgreSQL array of NAME.
+@derive(std.Eq)
+pub struct NAMEArray { pub items: Vec<NAME> }
+
+impl sql.ToVal for NAMEArray {
+    fn to_val(v: NAMEArray) -> sql.Val fails { sql.Error } {
+        let items: Vec<str> = []
+        for x in v.items { items.push(x.as_str()) }
+        sql.ToVal.to_val(TextArray { items })?
+    }
+}
+
+impl sql.FromVal for NAMEArray {
+    fn from_val(v: sql.Val) -> NAMEArray fails { sql.Error } {
+        let given: TextArray = sql.FromVal.from_val(v)?
+        let items: Vec<NAME> = []
+        for x in given.items { items.push(NAME.parse(x) ?? { fail sql.Error.Decode }) }
+        NAMEArray { items }
+    }
+}
+
+"##.replace("NAME", name)
+}
+
+/// The Blood type for a column of `table` ("schema.table", or empty).
+fn column_type(c: std.json.Cursor, table: str, mut types: Types) -> str fails { std.json.Bad, Unsupported } {
+    if c.bool_or("is_sqlc_slice", false)? { fail Unsupported { reason: "sqlc.slice is not supported; use = any(sqlc.arg(x)::text[])" } }
+    let pg = c.field("type")?
+    let schema = pg.str_or("schema", "")?
+    let name = pg.field("name")?.as_str()?
+    let is_array = c.bool_or("is_array", false)?
+    if is_array && c.i64_or("array_dims", 1)? > 1 { fail Unsupported { reason: "multidimensional arrays are not supported" } }
+    let nullable = !c.bool_or("not_null", false)?
+    let column = c.str_or("original_name", "")?
+    if column.is_empty() { column = c.str_or("name", "")? }
+    if !table.is_empty() && std.json.Cursor.new(types.overrides).opt_str("$table.$column")? is .Some(given) {
+        name = given
+        schema = ""
+        nullable = name.ends_with("?")
+        if nullable { name = name[0..name.len() - 1].clone() }
+        is_array = name.ends_with("[]")
+        if is_array { name = name[0..name.len() - 2].clone() }
+    }
+    if name.starts_with("pg_catalog.") { name = name[11..name.len()].clone() } else if schema != "" && schema != "pg_catalog" { name = "$schema.$name" }
     let ty: str = match name {
         "int2" | "smallint" | "smallserial" | "serial2" => "i16",
-        "int4" | "integer" | "serial" | "serial4" => "i32",
+        "int4" | "int" | "integer" | "serial" | "serial4" => "i32",
         "int8" | "bigint" | "bigserial" | "serial8" => "i64",
         "bool" | "boolean" => "bool",
-        "text" | "varchar" | "bpchar" | "name" | "uuid" | "json" | "jsonb" | "numeric" | "date" | "timestamp" | "timestamptz" => "str",
+        "text" | "varchar" | "bpchar" | "name" | "uuid" | "json" | "jsonb" | "numeric" | "decimal" | "date" | "timestamp" | "timestamptz" | "daterange" => "str",
         "float4" | "real" => "f32",
         "float8" | "double precision" => "f64",
         "bytea" => "Vec<u8>",
-        _ => fail Unsupported { reason: "unsupported PostgreSQL type: $name" },
+        "any" => fail Unsupported { reason: "sqlc could not infer the type of $table.$column; set it in the plugin's types option" },
+        _ => {
+            let found = ""
+            for e in types.enums {
+                if e.key == name || e.key == "public.$name" { found = e.name.clone() }
+            }
+            if found.is_empty() { fail Unsupported { reason: "unsupported PostgreSQL type: $name" } }
+            let _ = types.used_enums.insert(found.clone())
+            found
+        }
     }
-    if c.bool_or("not_null", false)? { ty } else { "Option<$ty>" }
+    if is_array {
+        let is_enum = types.used_enums.contains(ty)
+        if !is_enum && name != "text" && name != "varchar" && name != "uuid" { fail Unsupported { reason: "only text, uuid and enum arrays are supported, not $name[]" } }
+        types.used_array = true
+        if is_enum {
+            let _ = types.used_arrays.insert(ty.clone())
+            ty = "${ty}Array"
+        } else {
+            ty = "TextArray"
+        }
+    }
+    if nullable { "Option<$ty>" } else { ty }
+}
+
+/// A row struct. Columns are found by name, or by position when `repeated` names make that impossible.
+fn row_source(name: str, fields: Vec<str>, repeated: bool) -> str {
+    let all = std.text.join(fields, "")
+    if !repeated { return "@derive(sql.Row)\npub struct $name {\n$all}\n\n" }
+    let reads = ""
+    for i in 0..fields.len() {
+        let end = fields[i].find(":") ?? 0
+        reads.push("            ${fields[i][8..end]}: sql.FromVal.from_val(r.vals[$i])?,\n")
+    }
+    "/// Decoded by position, as its columns' names repeat or are missing.\npub struct $name {\n$all}\n\nimpl sql.Row for $name {\n    fn columns() -> Vec<str> { [] }\n    fn from_indexed(r: sql.Record, map: [u32]) -> $name fails { sql.Error } {\n        let _ = map\n        if r.len() != ${fields.len()} { fail sql.Error.Decode }\n        $name {\n$reads        }\n    }\n}\n\n"
+}
+
+/// "schema.table", or empty when the column has no table.
+fn table_key(c: std.json.Cursor, field: str) -> str fails { std.json.Bad } {
+    if c.opt_field(field)? is .Some(t) {
+        let schema = t.str_or("schema", "")?
+        return "${if schema.is_empty() { "public" } else { schema }}.${t.field("name")?.as_str()?}"
+    }
+    ""
 }
 
 fn literal(text: str) -> str {
@@ -43,14 +254,119 @@ fn literal(text: str) -> str {
     "r$hashes\"$text\"$hashes"
 }
 
-fn fields(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad, Unsupported } {
+fn push_field(col: std.json.Cursor, table: str, mut types: Types, mut seen: Set<str>, mut out: Vec<str>) fails { std.json.Bad, Unsupported } {
+    let raw = col.field("name")?.as_str()?
+    // An expression without an alias has no name.
+    let given = if raw.is_empty() { "column_${out.len() + 1}" } else { identifier(raw)? }
+    let name = given.clone()
+    let n: u64 = 2
+    // Like sqlc's Go output.
+    while !seen.insert(name.clone()) { name = "${given}_$n"; n = n + 1 }
+    out.push("    pub r#$name: ${column_type(col, table, mut types)?},\n")
+}
+
+/// Whether a column is a `coalesce` without an alias. sqlc names it after what is in it, and PostgreSQL calls it "coalesce".
+fn has_unnamed_coalesce(sql: str) -> bool {
+    let rest = sql.replace("COALESCE(", "coalesce(")
+    while true {
+        let at = rest.find("coalesce(") ?? { return false }
+        rest = rest[at + 9..rest.len()].clone()
+        let open: u64 = 1
+        let i: u64 = 0
+        while i < rest.len() && open > 0 {
+            if rest.byte(i) == '(' { open += 1 }
+            if rest.byte(i) == ')' { open -= 1 }
+            i += 1
+        }
+        let after = rest[i..rest.len()].trim()
+        if after.starts_with(",") || after.starts_with("from") || after.starts_with("FROM") { return true }
+    }
+    false
+}
+
+/// Whether some columns cannot be told apart by name.
+fn has_repeats(root: std.json.Cursor, c: std.json.Cursor, rows: [str]) -> bool fails { std.json.Bad } {
+    // A name that `push_field` had to change is not one of the given names.
+    let iter = c
+    let given: Set<str> = Set.new<str>()
+    while iter.next_elem()? is .Some(col) {
+        let embedded = table_key(col, "embed_table")?
+        if embedded.is_empty() { let _ = given.insert(col.field("name")?.as_str()?); continue }
+        let schemas = root.field("catalog")?.field("schemas")?
+        while schemas.next_elem()? is .Some(schema) {
+            let tables = schema.opt_field("tables")? ?? { continue }
+            while tables.next_elem()? is .Some(table) {
+                if table_key(table, "rel")? != embedded { continue }
+                let columns = table.field("columns")?
+                while columns.next_elem()? is .Some(x) { let _ = given.insert(x.field("name")?.as_str()?) }
+            }
+        }
+    }
+    given.contains("") || given.len() != rows.len()
+}
+
+/// Result fields. The columns of a `sqlc.embed` table are listed directly.
+fn fields(root: std.json.Cursor, c: std.json.Cursor, mut types: Types) -> Vec<str> fails { std.json.Bad, Unsupported } {
     let iter = c
     let out: Vec<str> = []
     let seen: Set<str> = Set.new<str>()
     while iter.next_elem()? is .Some(col) {
-        let name = identifier(col.field("name")?.as_str()?)?
-        if !seen.insert(name.clone()) { fail Unsupported { reason: "duplicate column: $name; add a SQL alias" } }
-        out.push("    pub r#$name: ${column_type(col)?},\n")
+        let embedded = table_key(col, "embed_table")?
+        if embedded.is_empty() {
+            push_field(col, table_key(col, "table")?, mut types, mut seen, mut out)?
+            continue
+        }
+        let found = false
+        let schemas = root.field("catalog")?.field("schemas")?
+        while schemas.next_elem()? is .Some(schema) {
+            let tables = schema.opt_field("tables")? ?? { continue }
+            while tables.next_elem()? is .Some(table) {
+                if table_key(table, "rel")? != embedded { continue }
+                found = true
+                let columns = table.field("columns")?
+                while columns.next_elem()? is .Some(x) { push_field(x, embedded, mut types, mut seen, mut out)? }
+            }
+        }
+        if !found { fail Unsupported { reason: "sqlc.embed: $embedded is not in the catalog" } }
+    }
+    out
+}
+
+/// Every table and view as a struct, but for those with a column this cannot type.
+fn table_structs(root: std.json.Cursor, mut types: Types) -> Vec<TableStruct> fails { std.json.Bad, Unsupported } {
+    let out: Vec<TableStruct> = []
+    let catalog = root.opt_field("catalog")? ?? { return out }
+    let schemas = catalog.opt_field("schemas")? ?? { return out }
+    while schemas.next_elem()? is .Some(schema) {
+        let tables = schema.opt_field("tables")? ?? { continue }
+        while tables.next_elem()? is .Some(table) {
+            let key = table_key(table, "rel")?
+            let columns = table.field("columns")?
+            let list: Vec<str> = []
+            let seen: Set<str> = Set.new<str>()
+            let typed = true
+            while columns.next_elem()? is .Some(x) {
+                try { push_field(x, key, mut types, mut seen, mut list)? } catch { Unsupported { reason } => { let _ = reason; typed = false }, e => { fail e } }
+            }
+            if !typed || list.is_empty() { continue }
+            let dot = key.find(".") ?? 0
+            let prefix = if key.starts_with("public.") { "" } else { pascal(key[0..dot].clone())? }
+            let name = "$prefix${pascal(key[dot + 1..key.len()].clone())?}"
+            out.push(TableStruct { key, name, fields: std.text.join(list, "") })
+        }
+    }
+    out
+}
+
+/// The table that all the columns come from, or empty.
+fn only_table(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let iter = c
+    let out = ""
+    while iter.next_elem()? is .Some(col) {
+        let key = table_key(col, "embed_table")?
+        if key.is_empty() { key = table_key(col, "table")? }
+        if key.is_empty() || (!out.is_empty() && out != key) { return "" }
+        out = key
     }
     out
 }
@@ -61,21 +377,38 @@ pub fn generate(request: str) -> str fails { std.json.Bad, std.Malformed, Unsupp
         fail Unsupported { reason: "only PostgreSQL is supported" }
     }
     let ns: str = "db"
+    let share = false
+    let types = Types { overrides: "{}", enums: pg_enums(root)?, used_enums: Set.new<str>(), used_array: false, used_arrays: Set.new<str>() }
     if root.opt_str("plugin_options")? is .Some(options) {
         if !options.is_empty() {
             let bytes = std.enc.base64_decode_vec(options, .Standard)?
-            ns = std.json.Cursor.new(bytes).str_or("namespace", "db")?
+            let given = std.json.Cursor.new(bytes)
+            ns = given.str_or("namespace", "db")?
+            share = given.bool_or("tables", false)?
+            if given.opt_field("types")? is .Some(t) { types.overrides = std.Vec.into_str(t.raw()?.to_vec())? }
         }
     }
     let _ = identifier(ns)?
     let out = "// Code generated by sqlc-gen-blood. DO NOT EDIT.\nnamespace $ns\n\n"
+    let body = ""
     let names: Set<str> = Set.new<str>()
+    let _ = names.insert("TextArray")
+    for e in types.enums {
+        if !names.insert(e.name.clone()) { fail Unsupported { reason: "generated name collision: ${e.name}" } }
+    }
+    let tables: Vec<TableStruct> = []
+    if share {
+        // Its own Types, so that only what the queries use is generated.
+        let unused = Types { overrides: types.overrides.clone(), enums: pg_enums(root)?, used_enums: Set.new<str>(), used_array: false, used_arrays: Set.new<str>() }
+        tables = table_structs(root, mut unused)?
+    }
+    let shared: Set<str> = Set.new<str>()
     let queries = root.field("queries")?
     while queries.next_elem()? is .Some(q) {
         let name = identifier(q.field("name")?.as_str()?)?
         if !names.insert(name.clone()) { fail Unsupported { reason: "duplicate query: $name" } }
         let cmd = q.field("cmd")?.as_str()?
-        if cmd != ":one" && cmd != ":many" && cmd != ":exec" && cmd != ":execrows" {
+        if cmd != ":one" && cmd != ":many" && cmd != ":exec" && cmd != ":execrows" && cmd != ":copyfrom" {
             fail Unsupported { reason: "unsupported query mode: $cmd" }
         }
         let params = q.field("params")?
@@ -88,39 +421,84 @@ pub fn generate(request: str) -> str fails { std.json.Bad, std.Malformed, Unsupp
                 fail Unsupported { reason: "$name: parameters must be sequential" }
             }
             let col = p.field("column")?
-            let pn = identifier(col.field("name")?.as_str()?)?
-            if !param_names.insert(pn.clone()) { fail Unsupported { reason: "$name: duplicate parameter: $pn" } }
-            param_fields.push("    pub r#$pn: ${column_type(col)?},\n")
+            let given_name = col.str_or("name", "")?
+            // Like sqlc's Go output, name a parameter it could not name after its position.
+            let base = if given_name.is_empty() { "dollar_$number" } else { identifier(given_name)? }
+            let pn = base.clone()
+            let n: u64 = 2
+            while !param_names.insert(pn.clone()) { pn = "${base}_$n"; n = n + 1 }
+            param_fields.push("    pub r#$pn: ${column_type(col, table_key(col, "table")?, mut types)?},\n")
             bindings.push("sql.ToVal.to_val(p.r#$pn)?")
             number = number + 1
         }
         if !param_fields.is_empty() {
             if !names.insert("${name}Params") { fail Unsupported { reason: "generated name collision: ${name}Params" } }
-            out.push("pub struct ${name}Params {\n${std.text.join(param_fields, "")}}\n\n")
+            body.push("pub struct ${name}Params {\n${std.text.join(param_fields, "")}}\n\n")
         }
-        let rows = fields(q.field("columns")?)?
-        if cmd == ":one" || cmd == ":many" {
+        let rows: Vec<str> = []
+        // Results that are not read may have any type, such as the `void` of pg_notify().
+        if cmd == ":one" || cmd == ":many" { rows = fields(root, q.field("columns")?, mut types)? }
+        let row = "${name}Row"
+        let whole = only_table(q.field("columns")?)?
+        let row_fields = std.text.join(rows, "")
+        for t in tables {
+            if t.key == whole && t.fields == row_fields { row = t.name.clone() }
+        }
+        if cmd != ":one" && cmd != ":many" { row = "" }
+        if !row.is_empty() && row != "${name}Row" {
+            if !shared.contains(row) {
+                if !names.insert(row.clone()) { fail Unsupported { reason: "generated name collision: $row" } }
+                let _ = shared.insert(row.clone())
+                body.push("/// A row of $whole.\n${row_source(row, rows, false)}")
+            }
+        } else if !row.is_empty() {
             if rows.is_empty() { fail Unsupported { reason: "$name: result columns required" } }
             if !names.insert("${name}Row") { fail Unsupported { reason: "generated name collision: ${name}Row" } }
-            out.push("@derive(sql.Row)\npub struct ${name}Row {\n${std.text.join(rows, "")}}\n\n")
-        } else if !rows.is_empty() {
-            fail Unsupported { reason: "$name: use :one or :many for RETURNING" }
+            body.push(row_source(row, rows, has_repeats(root, q.field("columns")?, rows)? || has_unnamed_coalesce(q.field("text")?.as_str()?)))
         }
         let args = if param_fields.is_empty() { "" } else { "p: ${name}Params" }
-        let result = match cmd { ":one" => "${name}Row", ":many" => "Vec<${name}Row>", ":execrows" => "i64", _ => "()" }
+        let result = match cmd { ":one" => row.clone(), ":many" => "Vec<$row>", ":execrows" => "i64", _ => "()" }
         let text = literal(q.field("text")?.as_str()?)
         let values = std.text.join(bindings, ", ")
         let call = match cmd {
-            ":one" => "sql.query_one<${name}Row>($text, [$values])?",
-            ":many" => "sql.query_as<${name}Row>($text, [$values])?",
+            ":one" => "first_row<$row>($text, [$values])?",
+            ":many" => "sql.query_as<$row>($text, [$values])?",
             _ => "sql.exec($text, [$values])?",
         }
-        out.push("pub fn r#$name($args) -> $result needs { sql.Db } fails { sql.Error } {\n")
-        if cmd == ":exec" { out.push("    let _ = $call\n") } else { out.push("    $call\n") }
-        out.push("}\n\n")
+        if cmd == ":copyfrom" {
+            if param_fields.is_empty() { fail Unsupported { reason: "$name: :copyfrom needs parameters" } }
+            body.push("/// Inserts every row or none, returning how many were inserted.\n")
+            body.push("pub fn r#$name(rows: [${name}Params]) -> i64 needs { sql.Db } fails { sql.Error } {\n")
+            body.push("    let ops: Vec<sql.BatchOp> = []\n    for p in rows {\n        ops.push(sql.BatchOp { kind: .Exec, sql: $text, params: [$values] })\n    }\n")
+            body.push("    let total: i64 = 0\n    for done in sql.Db.run_batch(.Auto, ops)? {\n        if done is .Exec { changes } { total = total + changes }\n    }\n    total\n}\n\n")
+            continue
+        }
+        body.push("pub fn r#$name($args) -> $result needs { sql.Db } fails { sql.Error } {\n")
+        if cmd == ":exec" { body.push("    let _ = $call\n") } else { body.push("    $call\n") }
+        body.push("}\n\n")
     }
+    for e in types.enums {
+        if types.used_enums.contains(e.name) { out.push(enum_source(e)?) }
+    }
+    if types.used_array { out.push(ARRAY_SOURCE) }
+    if body.contains("first_row<") { out.push(FIRST_ROW_SOURCE) }
+    for e in types.enums {
+        if !types.used_arrays.contains(e.name) { continue }
+        if !names.insert("${e.name}Array") { fail Unsupported { reason: "generated name collision: ${e.name}Array" } }
+        out.push(enum_array_source(e.name))
+    }
+    out.push(body)
     out
 }
+
+/// As with sqlc in Go, `:one` takes the first of several rows. `sql.query_one` would refuse them.
+const FIRST_ROW_SOURCE: str = r#"priv fn first_row<T: sql.Row>(text: str, values: [sql.Val]) -> T needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<T>(text, values)?
+    while rows.len() > 1 { let _ = rows.pop() ?? break }
+    rows.pop() ?? { fail sql.Error.NotFound }
+}
+
+"#
 
 @derive(std.Json)
 struct File { name: str, contents: str }

@@ -1,11 +1,13 @@
 namespace sqlc_gen_blood
 
+fn no_types() -> Types { Types { overrides: "{}", enums: [], used_enums: Set.new<str>(), used_array: false, used_arrays: Set.new<str>() } }
+
 test "generates typed PostgreSQL functions and preserves placeholders" {
     let request = r#"{"settings":{"engine":"postgresql"},"queries":[{"name":"FindTask","cmd":":one","text":"SELECT id, title FROM tasks WHERE id = $1","params":[{"number":1,"column":{"name":"id","not_null":true,"type":{"name":"int8"}}}],"columns":[{"name":"id","not_null":true,"type":{"name":"int8"}},{"name":"title","not_null":false,"type":{"name":"text"}}]}]}"#
     let out = generate(request)?
     assert out.contains("pub r#id: i64")
     assert out.contains("pub r#title: Option<str>")
-    assert out.contains("sql.query_one<FindTaskRow>")
+    assert out.contains("first_row<FindTaskRow>(r#") && out.contains("priv fn first_row<")
     assert out.contains("sql.ToVal.to_val(p.r#id)?")
     assert out.contains("$1")
 }
@@ -18,7 +20,7 @@ test "raw string fences cannot be terminated by SQL content" {
 test "rejects unsupported types and unsafe identifiers" {
     let bad = try identifier("bad-name")
     assert bad.is_err()
-    let bad_type: Option<str> = try column_type(std.json.Cursor.new(r#"{"not_null":true,"type":{"name":"unknown_type"}}"#))
+    let bad_type: Option<str> = try column_type(std.json.Cursor.new(r#"{"not_null":true,"type":{"name":"unknown_type"}}"#), "", mut no_types())
     assert bad_type.is_none()
 }
 
@@ -28,15 +30,64 @@ test "generates both execution modes and refuses unsupported modes" {
     assert out.contains("fn r#DeleteTask() -> ()")
     assert out.contains("let _ = sql.exec")
     assert out.contains("fn r#CountChanges() -> i64")
-    let bad: Option<str> = try generate(request.replace(":execrows", ":copyfrom"))
+    let bad: Option<str> = try generate(request.replace(":execrows", ":batchexec"))
     assert bad.is_none()
 }
 
 test "rejects custom types, arrays, and generated name collisions" {
-    let custom: Option<str> = try column_type(std.json.Cursor.new(r#"{"type":{"schema":"public","name":"int8"}}"#))
+    let custom: Option<str> = try column_type(std.json.Cursor.new(r#"{"type":{"schema":"public","name":"int8"}}"#), "", mut no_types())
     assert custom.is_none()
-    let array: Option<str> = try column_type(std.json.Cursor.new(r#"{"is_array":true,"type":{"name":"int8"}}"#))
+    let array: Option<str> = try column_type(std.json.Cursor.new(r#"{"is_array":true,"type":{"name":"int8"}}"#), "", mut no_types())
     assert array.is_none()
     let collision: Option<str> = try generate(r#"{"settings":{"engine":"postgresql"},"queries":[{"name":"Find","cmd":":one","text":"SELECT 1","params":[],"columns":[{"name":"n","not_null":true,"type":{"name":"int4"}}]},{"name":"FindRow","cmd":":exec","text":"DELETE FROM tasks","params":[],"columns":[]}]}"#)
     assert collision.is_none()
+}
+
+test "generates enums, arrays, embedded tables, type overrides and bulk inserts" {
+    let options = std.enc.base64_str(r#"{"namespace":"m","types":{"app.view.codes":"text[]","app.view.since":"date?"}}"#, .Standard)
+    let request = r#"{"settings":{"engine":"postgresql"},"plugin_options":"OPTIONS","catalog":{"schemas":[{"name":"app","enums":[{"name":"file_state","vals":["pending","in_progress"]}],"tables":[{"rel":{"schema":"app","name":"view"},"columns":[{"name":"codes","type":{"name":"any"}},{"name":"since","type":{"name":"any"}},{"name":"state","not_null":true,"type":{"name":"app.file_state"}}]}]}]},"queries":[{"name":"Views","cmd":":many","text":"SELECT","params":[{"number":1,"column":{"name":"ids","not_null":false,"is_array":true,"array_dims":1,"type":{"name":"uuid"}}}],"columns":[{"name":"view","type":{"name":""},"embed_table":{"schema":"app","name":"view"}},{"name":"n","not_null":true,"type":{"schema":"pg_catalog","name":"int8"}}]},{"name":"Load","cmd":":copyfrom","text":"insert","params":[{"number":1,"column":{"name":"state","not_null":true,"type":{"schema":"app","name":"file_state"}}}],"columns":[]}]}"#.replace("OPTIONS", options)
+    let out = generate(request)?
+    assert out.contains("namespace m\n")
+    assert out.contains("pub enum AppFileState { r#Pending, r#InProgress }")
+    assert out.contains("pub r#ids: Option<TextArray>")
+    assert out.contains("pub r#codes: TextArray")
+    assert out.contains("pub r#since: Option<str>")
+    assert out.contains("pub r#state: AppFileState")
+    assert out.contains("pub r#n: i64")
+    assert out.contains("fn r#Load(rows: [LoadParams]) -> i64")
+    let untyped: Option<str> = try generate(request.replace(options, ""))
+    assert untyped.is_none()
+}
+
+test "queries that return a whole table share its struct, when asked to" {
+    let request = r#"{"settings":{"engine":"postgresql"},"plugin_options":"OPTIONS","catalog":{"schemas":[{"name":"app","enums":[{"name":"color","vals":["red"]}],"tables":[{"rel":{"schema":"app","name":"big_task"},"columns":[{"name":"id","not_null":true,"type":{"name":"int8"}},{"name":"colors","type":{"name":"app.color"},"is_array":true}]},{"rel":{"schema":"app","name":"odd"},"columns":[{"name":"x","type":{"name":"point"}}]}]}]},"queries":[{"name":"One","cmd":":one","text":"a","params":[],"columns":COLUMNS},{"name":"All","cmd":":many","text":"b","params":[],"columns":COLUMNS},{"name":"Part","cmd":":one","text":"c","params":[],"columns":[{"name":"id","not_null":true,"type":{"name":"int8"},"table":{"schema":"app","name":"big_task"}}]}]}"#
+        .replace("COLUMNS", r#"[{"name":"id","not_null":true,"type":{"name":"int8"},"table":{"schema":"app","name":"big_task"}},{"name":"colors","is_array":true,"type":{"schema":"app","name":"color"},"table":{"schema":"app","name":"big_task"}}]"#)
+    let out = generate(request.replace("OPTIONS", std.enc.base64_str(r#"{"tables":true}"#, .Standard)))?
+    assert out.split("pub struct AppBigTask {").len() == 2
+    assert out.contains("pub r#colors: Option<AppColorArray>")
+    assert out.contains("fn r#One() -> AppBigTask needs")
+    assert out.contains("fn r#All() -> Vec<AppBigTask> needs")
+    assert out.contains("fn r#Part() -> PartRow needs")
+    assert !out.contains("OneRow")
+    let apart = generate(request.replace("OPTIONS", ""))?
+    assert apart.contains("fn r#One() -> OneRow needs")
+}
+
+test "repeated column names are numbered, and decoded by position" {
+    let out = generate(r#"{"settings":{"engine":"postgresql"},"queries":[{"name":"Find","cmd":":one","text":"q","params":[],"columns":[{"name":"id","not_null":true,"type":{"name":"int4"}},{"name":"id","type":{"name":"text"}}]}]}"#)?
+    assert out.contains("pub r#id_2: Option<str>")
+    assert out.contains("r#id_2: sql.FromVal.from_val(r.vals[1])?")
+    assert out.contains("fn columns() -> Vec<str> { [] }")
+}
+
+test "columns without a name are named after their position" {
+    let out = generate(r#"{"settings":{"engine":"postgresql"},"queries":[{"name":"Sum","cmd":":one","text":"q","params":[],"columns":[{"name":"","not_null":true,"type":{"name":"int4"}}]}]}"#)?
+    assert out.contains("pub r#column_1: i32")
+    assert out.contains("r.vals[0]")
+}
+
+test "a coalesce without an alias is decoded by position" {
+    let request = r#"{"settings":{"engine":"postgresql"},"queries":[{"name":"Sum","cmd":":one","text":"SQL","params":[],"columns":[{"name":"amount","not_null":true,"type":{"name":"int4"}}]}]}"#
+    assert generate(request.replace("SQL", "select COALESCE(nullif(r.amount, 1), 0) from r"))?.contains("r.vals[0]")
+    assert !generate(request.replace("SQL", "select coalesce(r.amount, 0) as amount from r where coalesce(r.x, 0) = 1"))?.contains("r.vals[0]")
 }
