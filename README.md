@@ -1,6 +1,6 @@
 # sqlc-gen-blood
 
-A sqlc **JSON process plugin written in Blood**, targeting Blood 0.0.25.
+A sqlc **JSON process plugin written in Blood**, targeting Blood 0.0.30.
 sqlc performs SQL/schema analysis; this plugin emits Blood structs and functions
 using the existing `sql.Db` service. No Go generator or new database driver.
 
